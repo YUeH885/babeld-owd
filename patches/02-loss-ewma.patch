@@ -1,0 +1,55 @@
+--- a/neighbour.c
++++ b/neighbour.c
+@@ -185,6 +185,24 @@
+         rc = 1;
+     }
+ 
++    if(!unicast && (neigh->ifp->flags & IF_LQ)) {
++        unsigned int old = neigh->hello_receive_rate;
++        unsigned int rate = hist->reach ? old : 0;
++        unsigned int decay = neigh->ifp->rtt_decay;
++
++        if(rate == 0) {
++            if(hello >= 0)
++                rate = 0x8000;
++        } else {
++            while(missed_hellos-- > 0)
++                rate = (decay + (256 - decay) * rate) / 256;
++            if(hello >= 0)
++                rate = (decay * 0x8000 + (256 - decay) * rate + 255) / 256;
++        }
++        neigh->hello_receive_rate = rate;
++        rc = rc || rate != old;
++    }
++
+     if(hello >= 0) {
+         hist->seqno = hello;
+         hist->reach >>= 1;
+@@ -293,13 +311,10 @@
+        ((ureach & 0xFFF0) == 0 || udelay >= 180000)) {
+         return INFINITY;
+     } else if((neigh->ifp->flags & IF_LQ)) {
+-        int sreach =
+-            ((reach & 0x8000) >> 2) +
+-            ((reach & 0x4000) >> 1) +
+-            (reach & 0x3FFF);
+-        /* 0 <= sreach <= 0x7FFF */
+-        int cost = (0x8000 * neigh->ifp->cost) / (sreach + 1);
+-        /* cost >= interface->cost */
++        unsigned int rate = MAX(neigh->hello_receive_rate, 1);
++        /* Keep the loss weight independent of the configured base cost. */
++        unsigned long long cost = neigh->ifp->cost +
++            (256U * (0x8000 - rate)) / rate;
+         if(delay >= 40000)
+             cost = (cost * (delay - 20000) + 10000) / 20000;
+         return MIN(cost, INFINITY);
+--- a/neighbour.h
++++ b/neighbour.h
+@@ -35,6 +35,7 @@
+     unsigned char address[16];
+     struct hello_history hello;
+     struct hello_history uhello; /* for Unicast Hellos */
++    unsigned int hello_receive_rate; /* EWMA, scaled by 32768. */
+     unsigned short txcost;
+     struct timeval ihu_time;
+     unsigned short ihu_interval;   /* in centiseconds */

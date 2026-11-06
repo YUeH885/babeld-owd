@@ -1,0 +1,7 @@
+babeld (1.13.1+ds-1+owd1) unstable; urgency=medium
+
+  * Use directional loss and realtime one-way delay metrics.
+  * Decouple loss penalty weight from interface base cost.
+  * Smooth multicast Hello receive rate with EWMA.
+
+ -- Yuzu <yuzu@localhost>  Fri, 06 Nov 2026 11:42:00 +0800
