@@ -14,5 +14,5 @@ for object in ./*.o; do
 done
 cc -g -O1 -I. "$project_root/tests/metrics.c" "$test_build/babeld.o" \
     "${objects[@]}" rfc6234/sha224-256.o -lb2 -lrt \
-    -Wl,--wrap=clock_gettime -o "$test_build/metrics"
+    -Wl,--wrap=clock_gettime -Wl,--wrap=kernel_route -o "$test_build/metrics"
 "$test_build/metrics"

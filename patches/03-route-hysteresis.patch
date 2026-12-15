@@ -1,0 +1,79 @@
+--- a/babeld.man
++++ b/babeld.man
+@@ -258,6 +258,13 @@ for smoothing metrics for performing route selection, and is
+ equivalent to the command-line option
+ .BR \-M .
+ .TP
++.BI route\-hysteresis " margin"
++This specifies the minimum smoothed metric advantage required before
++switching from the currently installed reachable route to a better
++candidate route.  Must be between 0 and 65535, inclusive.  The default
++is
++.BR 8 .
++.TP
+ .BR daemonise " {" true | false }
+ This specifies whether to daemonize at startup, and is equivalent to
+ the command-line option
+--- a/configuration.c
++++ b/configuration.c
+@@ -992,7 +992,8 @@ parse_option(int c, gnc_t gnc, void *closure, char *token)
+     if(config_finalised) {
+         if(strcmp(token, "link-detect") != 0 &&
+            strcmp(token, "log-file") != 0 &&
+-           strcmp(token, "smoothing-half-life") != 0)
++           strcmp(token, "smoothing-half-life") != 0 &&
++           strcmp(token, "route-hysteresis") != 0)
+             goto error;
+     }
+ 
+@@ -1109,6 +1110,16 @@ parse_option(int c, gnc_t gnc, void *closure, char *token)
+         if(c < -1 || h < 0)
+             goto error;
+         change_smoothing_half_life(h);
++    } else if(strcmp(token, "route-hysteresis") == 0) {
++        int h;
++        c = getint(c, &h, gnc, closure);
++        if(c < -1 || h < 0 || h > 0xFFFF)
++            goto error;
++        c = skip_eol(c, gnc, closure);
++        if(c < -1)
++            goto error;
++        route_hysteresis = h;
++        return c;
+     } else if(strcmp(token, "router-id") == 0) {
+         unsigned char *id = NULL;
+         c = getid(c, &id, gnc, closure);
+--- a/route.c
++++ b/route.c
+@@ -44,6 +44,7 @@ struct babel_route **routes = NULL;
+ static int route_slots = 0, max_route_slots = 0;
+ int kernel_metric = 0, reflect_kernel_metric = 0;
+ int allow_duplicates = -1;
++int route_hysteresis = DEFAULT_ROUTE_HYSTERESIS;
+ int diversity_factor = 256;     /* in units of 1/256 */
+ 
+ static int smoothing_half_life = 0;
+@@ -1041,7 +1042,8 @@ consider_route(struct babel_route *route)
+         goto install;
+ 
+     if(route_metric(installed) >= route_metric(route) &&
+-       route_smoothed_metric(installed) > route_smoothed_metric(route))
++       route_smoothed_metric(installed) >
++       route_smoothed_metric(route) + route_hysteresis)
+         goto install;
+ 
+     return;
+--- a/route.h
++++ b/route.h
+@@ -38,8 +38,11 @@ struct babel_route {
+ 
+ struct route_stream;
+ 
++#define DEFAULT_ROUTE_HYSTERESIS 8
++
+ extern struct babel_route **routes;
+ extern int kernel_metric, allow_duplicates, reflect_kernel_metric;
++extern int route_hysteresis;
+ 
+ static inline int
+ route_metric(const struct babel_route *route)

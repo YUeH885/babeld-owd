@@ -1,31 +1,214 @@
+--- a/babeld.man
++++ b/babeld.man
+@@ -429,6 +429,22 @@ and
+ .BR 0
+ otherwise.
+ .TP
++.BI loss\-decay " decay"
++This specifies the decay factor for the two-stage exponential moving
++average of multicast Hello packet loss, in units of 1/256.  Must be
++between 1 and 256, inclusive.  Higher values react faster to packet loss
++and recovery.  The default is
++.BR 8 .
++.TP
++.BI loss\-penalty " cost"
++This specifies the cost weight applied to multicast Hello packet loss when
++.B link\-quality
++is enabled, adding
++.BI loss\-penalty " * (p / (1 - p)) * min(p / 0.05, 1)"
++to the interface base cost.  Must be between 1 and 65535, inclusive.
++The default is
++.BR 2048 .
++.TP
+ .BR v4-via-v6 " {" true | false }
+ Whether to announce IPv4 routes through this interface even when there is
+ no IPv4 address.  The default depends on the kernel version.
+--- a/configuration.c
++++ b/configuration.c
+@@ -23,6 +23,8 @@ THE SOFTWARE.
+ #include <stdlib.h>
+ #include <string.h>
+ #include <stdio.h>
++#include <errno.h>
++#include <limits.h>
+ #include <sys/time.h>
+ #include <sys/socket.h>
+ #include <netinet/in.h>
+@@ -157,17 +159,18 @@ static int
+ getint(int c, int *int_r, gnc_t gnc, void *closure)
+ {
+     char *t, *end;
+-    int i;
++    long l;
+     c = getword(c, &t, gnc, closure);
+     if(c < -1)
+         return c;
+-    i = strtol(t, &end, 0);
+-    if(*end != '\0') {
++    errno = 0;
++    l = strtol(t, &end, 0);
++    if(*end != '\0' || errno == ERANGE || l < INT_MIN || l > INT_MAX) {
+         free(t);
+         return -2;
+     }
+     free(t);
+-    *int_r = i;
++    *int_r = (int)l;
+     return c;
+ }
+ 
+@@ -658,6 +661,18 @@ parse_anonymous_ifconf(int c, gnc_t gnc, void *closure,
+             if(c < -1 || penalty <= 0 || penalty > 0xFFFF)
+                 goto error;
+             if_conf->max_rtt_penalty = penalty;
++        } else if(strcmp(token, "loss-decay") == 0) {
++            int decay;
++            c = getint(c, &decay, gnc, closure);
++            if(c < -1 || decay <= 0 || decay > 256)
++                goto error;
++            if_conf->loss_decay = decay;
++        } else if(strcmp(token, "loss-penalty") == 0) {
++            int penalty;
++            c = getint(c, &penalty, gnc, closure);
++            if(c < -1 || penalty <= 0 || penalty > 0xFFFF)
++                goto error;
++            if_conf->loss_penalty = penalty;
+         } else if(strcmp(token, "key") == 0) {
+             char *key_id;
+             struct key *key;
+@@ -906,6 +921,8 @@ merge_ifconf(struct interface_conf *dest,
+     MERGE(rtt_min);
+     MERGE(rtt_max);
+     MERGE(max_rtt_penalty);
++    MERGE(loss_decay);
++    MERGE(loss_penalty);
+     MERGE(v4viav6);
+     MERGE(probe_mtu);
+     MERGE(key);
+--- a/interface.c
++++ b/interface.c
+@@ -430,6 +430,19 @@ interface_updown(struct interface *ifp, int up)
+                     "but timestamps are disabled on interface %s.\n",
+                     ifp->name);
+ 
++        ifp->loss_decay =
++            IF_CONF(ifp, loss_decay) > 0 ?
++            IF_CONF(ifp, loss_decay) : DEFAULT_LOSS_DECAY;
++        ifp->loss_penalty =
++            IF_CONF(ifp, loss_penalty) > 0 ?
++            IF_CONF(ifp, loss_penalty) : DEFAULT_LOSS_PENALTY;
++        if((IF_CONF(ifp, loss_decay) > 0 || IF_CONF(ifp, loss_penalty) > 0) &&
++           !(ifp->flags & IF_LQ))
++            fprintf(stderr,
++                    "Warning: loss parameters are set "
++                    "but link-quality is disabled on interface %s.\n",
++                    ifp->name);
++
+         if(IF_CONF(ifp, rfc6126) == CONFIG_YES)
+             ifp->flags |= IF_RFC6126;
+         else
+--- a/interface.h
++++ b/interface.h
+@@ -62,6 +62,8 @@ struct interface_conf {
+     unsigned int rtt_min;
+     unsigned int rtt_max;
+     unsigned int max_rtt_penalty;
++    unsigned int loss_decay;
++    unsigned int loss_penalty;
+     struct key *key;
+     struct interface_conf *next;
+ };
+@@ -70,6 +72,9 @@ struct interface_conf {
+ #define CONFIG_NO 1
+ #define CONFIG_YES 2
+ 
++#define DEFAULT_LOSS_DECAY 8
++#define DEFAULT_LOSS_PENALTY 2048
++
+ /* Interface is up. */
+ #define IF_UP (1 << 0)
+ /* Interface known to be wireless, unknown otherwise. */
+@@ -148,6 +153,9 @@ struct interface {
+     unsigned int rtt_min;
+     unsigned int rtt_max;
+     unsigned int max_rtt_penalty;
++    /* Parameters for two-stage EWMA packet-loss estimation and penalty scaling. */
++    unsigned int loss_decay;
++    unsigned int loss_penalty;
+     struct key *key;
+     unsigned int pc;
+     unsigned char index[INDEX_LEN];
 --- a/neighbour.c
 +++ b/neighbour.c
-@@ -185,6 +185,24 @@
+@@ -21,6 +21,7 @@ THE SOFTWARE.
+ */
+ 
+ #include <stdlib.h>
++#include <stdint.h>
+ #include <string.h>
+ #include <stdio.h>
+ #include <sys/time.h>
+@@ -127,6 +128,25 @@ find_neighbour(const unsigned char *address, struct interface *ifp)
+     return neigh;
+ }
+ 
++static unsigned int
++loss_penalty_cost(const struct interface *ifp, unsigned int loss)
++{
++    uint64_t denom, penalty;
++
++    if(loss >= LOSS_EWMA_ONE)
++        return INFINITY;
++
++    denom = LOSS_EWMA_ONE - loss;
++    /* Quadratic below 5% loss to dampen isolated drops;
++       linear in p / (1 - p) at or above 5%. */
++    if((uint64_t)loss * 20ULL < LOSS_EWMA_ONE)
++        penalty = ((uint64_t)ifp->loss_penalty * 20ULL * loss * loss) /
++            (denom * LOSS_EWMA_ONE);
++    else
++        penalty = ((uint64_t)ifp->loss_penalty * loss) / denom;
++    return MIN(ifp->cost + penalty, INFINITY);
++}
++
+ /* Recompute a neighbour's rxcost.  Return true if anything changed.
+    This does not call local_notify_neighbour, see update_neighbour_metric. */
+ int
+@@ -185,6 +205,33 @@ update_neighbour(struct neighbour *neigh, struct hello_history *hist,
          rc = 1;
      }
  
 +    if(!unicast && (neigh->ifp->flags & IF_LQ)) {
-+        unsigned int old = neigh->hello_receive_rate;
-+        unsigned int rate = hist->reach ? old : 0;
-+        unsigned int decay = neigh->ifp->rtt_decay;
++        unsigned int old2 = neigh->hello_loss2;
++        unsigned int loss1 = hist->reach ? neigh->hello_loss1 : 0;
++        unsigned int loss2 = hist->reach ? neigh->hello_loss2 : 0;
++        unsigned int decay = neigh->ifp->loss_decay;
 +
-+        if(rate == 0) {
-+            if(hello >= 0)
-+                rate = 0x8000;
-+        } else {
-+            while(missed_hellos-- > 0)
-+                rate = (decay + (256 - decay) * rate) / 256;
-+            if(hello >= 0)
-+                rate = (decay * 0x8000 + (256 - decay) * rate + 255) / 256;
++        if(hist->reach != 0) {
++            while(missed_hellos-- > 0) {
++                loss1 = (unsigned int)(((uint64_t)(256 - decay) * loss1 +
++                                        (uint64_t)decay * LOSS_EWMA_ONE +
++                                        128) >> 8);
++                loss2 = (unsigned int)(((uint64_t)(256 - decay) * loss2 +
++                                        (uint64_t)decay * loss1 + 128) >> 8);
++            }
++            if(hello >= 0) {
++                loss1 = (unsigned int)(((uint64_t)(256 - decay) * loss1 +
++                                        128) >> 8);
++                loss2 = (unsigned int)(((uint64_t)(256 - decay) * loss2 +
++                                        (uint64_t)decay * loss1 + 128) >> 8);
++            }
 +        }
-+        neigh->hello_receive_rate = rate;
-+        rc = rc || rate != old;
++        neigh->hello_loss1 = loss1;
++        neigh->hello_loss2 = loss2;
++        rc = rc || loss_penalty_cost(neigh->ifp, loss2) !=
++            loss_penalty_cost(neigh->ifp, old2);
 +    }
 +
      if(hello >= 0) {
          hist->seqno = hello;
          hist->reach >>= 1;
-@@ -293,13 +311,10 @@
+@@ -293,14 +340,12 @@ neighbour_rxcost(struct neighbour *neigh)
         ((ureach & 0xFFF0) == 0 || udelay >= 180000)) {
          return INFINITY;
      } else if((neigh->ifp->flags & IF_LQ)) {
@@ -36,20 +219,33 @@
 -        /* 0 <= sreach <= 0x7FFF */
 -        int cost = (0x8000 * neigh->ifp->cost) / (sreach + 1);
 -        /* cost >= interface->cost */
-+        unsigned int rate = MAX(neigh->hello_receive_rate, 1);
-+        /* Keep the loss weight independent of the configured base cost. */
-+        unsigned long long cost = neigh->ifp->cost +
-+            (256U * (0x8000 - rate)) / rate;
-         if(delay >= 40000)
+-        if(delay >= 40000)
++        uint64_t cost;
++        /* Link-quality estimation requires multicast Hello reachability. */
++        if((reach & 0xFFF0) == 0 || delay >= 180000)
++            return INFINITY;
++        cost = loss_penalty_cost(neigh->ifp, neigh->hello_loss2);
++        if(cost < INFINITY && delay >= 40000)
              cost = (cost * (delay - 20000) + 10000) / 20000;
          return MIN(cost, INFINITY);
+     } else {
 --- a/neighbour.h
 +++ b/neighbour.h
-@@ -35,6 +35,7 @@
+@@ -20,6 +20,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+ THE SOFTWARE.
+ */
+ 
++#define LOSS_EWMA_ONE (1U << 24)
++
+ struct hello_history {
+     unsigned short reach;
+     unsigned short interval;    /* in centiseconds */
+@@ -35,6 +37,8 @@ struct neighbour {
      unsigned char address[16];
      struct hello_history hello;
      struct hello_history uhello; /* for Unicast Hellos */
-+    unsigned int hello_receive_rate; /* EWMA, scaled by 32768. */
++    unsigned int hello_loss1;    /* First-stage Hello loss EWMA, Q24. */
++    unsigned int hello_loss2;    /* Second-stage Hello loss EWMA, Q24. */
      unsigned short txcost;
      struct timeval ihu_time;
      unsigned short ihu_interval;   /* in centiseconds */
