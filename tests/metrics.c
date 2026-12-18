@@ -19,6 +19,11 @@ __wrap_clock_gettime(clockid_t id, struct timespec *ts)
     return 0;
 }
 
+static int kroute_calls = 0;
+static int kroute_last_op = -1;
+static unsigned int kroute_last_metric = 0;
+static unsigned int kroute_last_newmetric = 0;
+
 int
 __wrap_kernel_route(int operation, int table,
                     const unsigned char *dest, unsigned short plen,
@@ -28,10 +33,14 @@ __wrap_kernel_route(int operation, int table,
                     const unsigned char *newgate, int newifindex,
                     unsigned int newmetric, int newtable)
 {
-    (void)operation; (void)table; (void)dest; (void)plen;
+    (void)table; (void)dest; (void)plen;
     (void)src; (void)src_plen; (void)pref_src; (void)gate;
-    (void)ifindex; (void)metric; (void)newgate; (void)newifindex;
-    (void)newmetric; (void)newtable;
+    (void)ifindex; (void)newgate; (void)newifindex;
+    (void)newtable;
+    kroute_calls++;
+    kroute_last_op = operation;
+    kroute_last_metric = metric;
+    kroute_last_newmetric = newmetric;
     return 1;
 }
 
@@ -295,6 +304,140 @@ hysteresis_tests(void)
 }
 
 static void
+kernel_metric_hysteresis_tests(void)
+{
+    struct interface if1 = {0}, if2 = {0};
+    struct neighbour n1 = {0}, n2 = {0};
+    const unsigned char id[8] = {9, 8, 7, 6, 5, 4, 3, 2};
+    const unsigned char prefix[16] = {0xfd, 0x6a, 0, 0, 0, 0, 0, 0,
+                                      0, 0, 0, 0, 0, 0, 0, 9};
+    const unsigned char zero[16] = {0};
+    const unsigned char nh1[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+                                   0, 0, 0, 0, 0, 0, 0, 11};
+    const unsigned char nh2[16] = {0xfe, 0x80, 0, 0, 0, 0, 0, 0,
+                                   0, 0, 0, 0, 0, 0, 0, 12};
+    struct babel_route *r1, *r2;
+    int saved_reflect = reflect_kernel_metric;
+    int saved_kmetric = kernel_metric;
+    int calls;
+
+    change_smoothing_half_life(0);
+    reflect_kernel_metric = 1;
+    kernel_metric = 0;
+    route_hysteresis = 0;
+    kernel_metric_hysteresis = DEFAULT_KERNEL_METRIC_HYSTERESIS;
+
+    strcpy(if1.name, "km1");
+    strcpy(if2.name, "km2");
+    if1.ifindex = 201;
+    if2.ifindex = 202;
+    if1.flags = if2.flags = IF_UP | IF_LQ | IF_TIMESTAMPS;
+    if1.cost = if2.cost = 1;
+    if1.rtt_min = if2.rtt_min = 1000;
+    if1.rtt_max = if2.rtt_max = 301000;
+    if1.max_rtt_penalty = if2.max_rtt_penalty = 300;
+    if1.loss_decay = if2.loss_decay = DEFAULT_LOSS_DECAY;
+    if1.loss_penalty = if2.loss_penalty = DEFAULT_LOSS_PENALTY;
+
+    n1.ifp = &if1;
+    n2.ifp = &if2;
+    memcpy(n1.address, nh1, 16);
+    memcpy(n2.address, nh2, 16);
+    n1.hello.reach = n2.hello.reach = 0xFFFF;
+    n1.hello.time = n2.hello.time = now;
+    n1.txcost = n2.txcost = 1;
+    n1.rtt = 21000; /* cost 21 */
+    n2.rtt = 101000; /* cost 101 */
+    n1.rtt_time = n2.rtt_time = now;
+
+    kroute_calls = 0;
+    r1 = update_route(id, prefix, 128, zero, 0, 1, 0, 600, &n1, nh1);
+    assert(r1 && r1->installed && r1->installed_metric == 21);
+    assert(kroute_calls == 1 && kroute_last_op == ROUTE_ADD &&
+           kroute_last_metric == 21);
+
+    /* Drift within +/- kernel_metric_hysteresis (8) does not touch the kernel. */
+    n1.rtt = 29000; /* cost 29 (diff = +8) */
+    update_route_metric(r1);
+    assert(route_metric(r1) == 29 && r1->installed_metric == 21);
+    assert(kroute_calls == 1);
+
+    n1.rtt = 13000; /* cost 13 (diff = -8) */
+    update_route_metric(r1);
+    assert(route_metric(r1) == 13 && r1->installed_metric == 21);
+    assert(kroute_calls == 1);
+
+    /* Drift by kernel_metric_hysteresis + 1 (9) updates kernel and re-centers. */
+    n1.rtt = 30000; /* cost 30 (diff = +9) */
+    update_route_metric(r1);
+    assert(route_metric(r1) == 30 && r1->installed_metric == 30);
+    assert(kroute_calls == 2 && kroute_last_op == ROUTE_MODIFY &&
+           kroute_last_metric == 21 && kroute_last_newmetric == 30);
+
+    /* Small reverse jitter after re-centering does not oscillate. */
+    n1.rtt = 29000; /* cost 29 (diff = -1 from 30) */
+    update_route_metric(r1);
+    assert(route_metric(r1) == 29 && r1->installed_metric == 30);
+    assert(kroute_calls == 2);
+
+    /* Switching routes flushes the installed kernel priority (30), not 29. */
+    n2.rtt = 12000; /* cost 12 */
+    r2 = update_route(id, prefix, 128, zero, 0, 1, 0, 600, &n2, nh2);
+    assert(r2 && r2->installed && !r1->installed && r2->installed_metric == 12);
+    assert(kroute_calls == 3 && kroute_last_op == ROUTE_MODIFY &&
+           kroute_last_metric == 30 && kroute_last_newmetric == 12);
+
+    /* Uninstalling flushes the installed kernel priority (12), not drifted 20. */
+    n2.rtt = 20000; /* cost 20 (diff = +8 <= 8) */
+    update_route_metric(r2);
+    assert(route_metric(r2) == 20 && r2->installed_metric == 12);
+    assert(kroute_calls == 3);
+
+    calls = kroute_calls;
+    uninstall_route(r2);
+    assert(!r2->installed);
+    assert(kroute_calls == calls + 1 && kroute_last_op == ROUTE_FLUSH &&
+           kroute_last_metric == 12);
+
+    /* Retraction and recovery bypass kernel_metric_hysteresis immediately. */
+    flush_all_routes();
+    kernel_metric_hysteresis = 1000;
+
+    n1.txcost = 1;
+    n1.rtt = 20000; /* cost 20 */
+    r1 = update_route(id, prefix, 128, zero, 0, 2, 0, 600, &n1, nh1);
+    assert(r1 && r1->installed && r1->installed_metric == 20);
+    calls = kroute_calls;
+    n1.txcost = INFINITY;
+    update_route_metric(r1);
+    assert(r1->installed && r1->installed_metric == KERNEL_INFINITY);
+    assert(kroute_calls == calls + 1 && kroute_last_op == ROUTE_MODIFY &&
+           kroute_last_metric == 20 && kroute_last_newmetric == KERNEL_INFINITY);
+
+    calls = kroute_calls;
+    n1.txcost = 1;
+    update_route_metric(r1);
+    assert(r1->installed && r1->installed_metric == 20);
+    assert(kroute_calls == calls + 1 && kroute_last_op == ROUTE_MODIFY &&
+           kroute_last_metric == KERNEL_INFINITY && kroute_last_newmetric == 20);
+
+    /* Setting kernel_metric_hysteresis = 0 restores 1-unit updates. */
+    kernel_metric_hysteresis = 0;
+    calls = kroute_calls;
+    n1.rtt = 21000; /* cost 21 (diff = +1) */
+    update_route_metric(r1);
+    assert(r1->installed_metric == 21);
+    assert(kroute_calls == calls + 1 && kroute_last_op == ROUTE_MODIFY &&
+           kroute_last_metric == 20 && kroute_last_newmetric == 21);
+
+    flush_all_routes();
+    reflect_kernel_metric = saved_reflect;
+    kernel_metric = saved_kmetric;
+    route_hysteresis = DEFAULT_ROUTE_HYSTERESIS;
+    kernel_metric_hysteresis = DEFAULT_KERNEL_METRIC_HYSTERESIS;
+}
+
+static void
 config_tests(void)
 {
     char valid_default[] = "default loss-decay 6 loss-penalty 4096\n";
@@ -311,6 +454,11 @@ config_tests(void)
     char bad_hyst_low[] = "route-hysteresis -1\n";
     char bad_hyst_high[] = "route-hysteresis 65536\n";
     char bad_hyst_extra[] = "route-hysteresis 0 extra\n";
+    char valid_km_hyst[] = "kernel-metric-hysteresis 24\n";
+    char valid_km_hyst_runtime[] = "kernel-metric-hysteresis 0\n";
+    char bad_km_hyst_low[] = "kernel-metric-hysteresis -1\n";
+    char bad_km_hyst_high[] = "kernel-metric-hysteresis 65536\n";
+    char bad_km_hyst_extra[] = "kernel-metric-hysteresis 0 extra\n";
     struct interface *ifp;
     int seen_tun0 = 0, seen_tun1 = 0;
 
@@ -341,6 +489,18 @@ config_tests(void)
                                     sizeof(bad_hyst_extra) - 1, NULL) < 0);
     assert(route_hysteresis == 12);
 
+    assert(parse_config_from_string(bad_km_hyst_low,
+                                    sizeof(bad_km_hyst_low) - 1, NULL) < 0);
+    assert(parse_config_from_string(bad_km_hyst_high,
+                                    sizeof(bad_km_hyst_high) - 1, NULL) < 0);
+    assert(parse_config_from_string(valid_km_hyst,
+                                    sizeof(valid_km_hyst) - 1, NULL) ==
+           CONFIG_ACTION_DONE);
+    assert(kernel_metric_hysteresis == 24);
+    assert(parse_config_from_string(bad_km_hyst_extra,
+                                    sizeof(bad_km_hyst_extra) - 1, NULL) < 0);
+    assert(kernel_metric_hysteresis == 24);
+
     assert(parse_config_from_string(valid_default,
                                     sizeof(valid_default) - 1, NULL) ==
            CONFIG_ACTION_DONE);
@@ -366,6 +526,14 @@ config_tests(void)
                                     sizeof(valid_hyst_runtime) - 1, NULL) ==
            CONFIG_ACTION_DONE);
     assert(route_hysteresis == 0);
+    assert(parse_config_from_string(bad_km_hyst_extra,
+                                    sizeof(bad_km_hyst_extra) - 1, NULL) < 0);
+    assert(kernel_metric_hysteresis == 24);
+    assert(parse_config_from_string(valid_km_hyst_runtime,
+                                    sizeof(valid_km_hyst_runtime) - 1, NULL) ==
+           CONFIG_ACTION_DONE);
+    assert(kernel_metric_hysteresis == 0);
+    kernel_metric_hysteresis = DEFAULT_KERNEL_METRIC_HYSTERESIS;
     local_server_write = 0;
 
     FOR_ALL_INTERFACES(ifp) {
@@ -459,6 +627,7 @@ main(void)
     loss_tests(&ifp);
     config_tests();
     hysteresis_tests();
+    kernel_metric_hysteresis_tests();
 
     free(n->buf.buf);
     free(n);

@@ -1,0 +1,199 @@
+--- a/babeld.man
++++ b/babeld.man
+@@ -165,6 +165,17 @@
+ +
+ .BR metric .
+ .TP
++.BI kernel\-metric\-hysteresis " margin"
++When
++.B reflect-kernel-metric
++is enabled, an installed route's kernel priority is only updated when
++the absolute difference between the new priority and the currently
++installed priority exceeds
++.IR margin .
++Route retractions and recoveries always update the kernel immediately.
++Must be between 0 and 65535, inclusive.  The default is
++.BR 8 .
++.TP
+ .BI allow-duplicates " priority"
+ This allows duplicating external routes when their kernel priority is
+ at least
+--- a/configuration.c
++++ b/configuration.c
+@@ -993,7 +993,8 @@
+         if(strcmp(token, "link-detect") != 0 &&
+            strcmp(token, "log-file") != 0 &&
+            strcmp(token, "smoothing-half-life") != 0 &&
+-           strcmp(token, "route-hysteresis") != 0)
++           strcmp(token, "route-hysteresis") != 0 &&
++           strcmp(token, "kernel-metric-hysteresis") != 0)
+             goto error;
+     }
+ 
+@@ -1120,6 +1121,16 @@
+             goto error;
+         route_hysteresis = h;
+         return c;
++    } else if(strcmp(token, "kernel-metric-hysteresis") == 0) {
++        int h;
++        c = getint(c, &h, gnc, closure);
++        if(c < -1 || h < 0 || h > 0xFFFF)
++            goto error;
++        c = skip_eol(c, gnc, closure);
++        if(c < -1)
++            goto error;
++        kernel_metric_hysteresis = h;
++        return c;
+     } else if(strcmp(token, "router-id") == 0) {
+         unsigned char *id = NULL;
+         c = getid(c, &id, gnc, closure);
+--- a/route.c
++++ b/route.c
+@@ -45,6 +45,7 @@
+ int kernel_metric = 0, reflect_kernel_metric = 0;
+ int allow_duplicates = -1;
+ int route_hysteresis = DEFAULT_ROUTE_HYSTERESIS;
++int kernel_metric_hysteresis = DEFAULT_KERNEL_METRIC_HYSTERESIS;
+ int diversity_factor = 256;     /* in units of 1/256 */
+ 
+ static int smoothing_half_life = 0;
+@@ -419,6 +420,23 @@
+         }
+ }
+ 
++static int
++kernel_metric_should_update(int old_metric, int new_metric)
++{
++    int diff;
++
++    if(old_metric == new_metric)
++        return 0;
++
++    /* Always reflect route retractions and recoveries immediately. */
++    if(old_metric >= KERNEL_INFINITY || new_metric >= KERNEL_INFINITY)
++        return 1;
++
++    diff = new_metric > old_metric ?
++        new_metric - old_metric : old_metric - new_metric;
++    return diff > kernel_metric_hysteresis;
++}
++
+ /* This is used to maintain the invariant that the installed route is at
+    the head of the list. */
+ static void
+@@ -468,7 +486,7 @@
+ void
+ install_route(struct babel_route *route)
+ {
+-    int i, rc;
++    int i, rc, kmetric;
+ 
+     if(route->installed)
+         return;
+@@ -487,17 +505,18 @@
+         return;
+     }
+ 
++    kmetric = metric_to_kernel(route_metric(route));
+     debugf("install_route(%s from %s)\n",
+            format_prefix(route->src->prefix, route->src->plen),
+            format_prefix(route->src->src_prefix, route->src->src_plen));
+-    rc = change_route(ROUTE_ADD, route, metric_to_kernel(route_metric(route)),
+-                      NULL, 0, 0);
++    rc = change_route(ROUTE_ADD, route, kmetric, NULL, 0, 0);
+     if(rc < 0 && errno != EEXIST) {
+         perror("kernel_route(ADD)");
+         return;
+     }
+ 
+     route->installed = 1;
++    route->installed_metric = kmetric;
+     move_installed_route(route, i);
+ 
+     local_notify_route(route, LOCAL_CHANGE);
+@@ -516,7 +535,7 @@
+     debugf("uninstall_route(%s from %s)\n",
+            format_prefix(route->src->prefix, route->src->plen),
+            format_prefix(route->src->src_prefix, route->src->src_plen));
+-    rc = change_route(ROUTE_FLUSH, route, metric_to_kernel(route_metric(route)),
++    rc = change_route(ROUTE_FLUSH, route, route->installed_metric,
+                       NULL, 0, 0);
+     if(rc < 0) {
+         perror("kernel_route(FLUSH)");
+@@ -532,7 +551,7 @@
+ static void
+ switch_routes(struct babel_route *old, struct babel_route *new)
+ {
+-    int rc;
++    int rc, new_kmetric;
+ 
+     if(!old) {
+         install_route(new);
+@@ -546,12 +565,13 @@
+         fprintf(stderr, "WARNING: switching to unfeasible route "
+                 "(this shouldn't happen).");
+ 
++    new_kmetric = metric_to_kernel(route_metric(new));
+     debugf("switch_routes(%s from %s)\n",
+            format_prefix(old->src->prefix, old->src->plen),
+            format_prefix(old->src->src_prefix, old->src->src_plen));
+-    rc = change_route(ROUTE_MODIFY, old, metric_to_kernel(route_metric(old)),
++    rc = change_route(ROUTE_MODIFY, old, old->installed_metric,
+                       new->nexthop, new->neigh->ifp->ifindex,
+-                      metric_to_kernel(route_metric(new)));
++                      new_kmetric);
+     if(rc < 0) {
+         perror("kernel_route(MODIFY)");
+         return;
+@@ -559,6 +579,7 @@
+ 
+     old->installed = 0;
+     new->installed = 1;
++    new->installed_metric = new_kmetric;
+     move_installed_route(new, find_route_slot(new->src->prefix, new->src->plen,
+                                               new->src->src_prefix,
+                                               new->src->src_plen,
+@@ -571,10 +592,11 @@
+ change_route_metric(struct babel_route *route,
+                     unsigned refmetric, unsigned cost, unsigned add)
+ {
+-    int old_metric = metric_to_kernel(route_metric(route)),
++    int old_metric = route->installed_metric,
+         new_metric = metric_to_kernel(MIN(refmetric + cost + add, INFINITY));
+ 
+-    if(route->installed && old_metric != new_metric) {
++    if(route->installed &&
++       kernel_metric_should_update(old_metric, new_metric)) {
+         int rc;
+         debugf("change_route_metric(%s from %s, %d -> %d)\n",
+                format_prefix(route->src->prefix, route->src->plen),
+@@ -586,6 +608,7 @@
+             perror("kernel_route(MODIFY metric)");
+             return;
+         }
++        route->installed_metric = new_metric;
+     }
+ 
+     /* Update route->smoothed_metric using the old metric. */
+--- a/route.h
++++ b/route.h
+@@ -33,16 +33,19 @@
+     unsigned short smoothed_metric; /* for route selection */
+     time_t smoothed_metric_time;
+     short installed;
++    int installed_metric;
+     struct babel_route *next;
+ };
+ 
+ struct route_stream;
+ 
+ #define DEFAULT_ROUTE_HYSTERESIS 8
++#define DEFAULT_KERNEL_METRIC_HYSTERESIS 8
+ 
+ extern struct babel_route **routes;
+ extern int kernel_metric, allow_duplicates, reflect_kernel_metric;
+ extern int route_hysteresis;
++extern int kernel_metric_hysteresis;
+ 
+ static inline int
+ route_metric(const struct babel_route *route)

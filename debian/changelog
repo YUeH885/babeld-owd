@@ -1,3 +1,11 @@
+babeld (1.13.1+ds-1+owd3) unstable; urgency=medium
+
+  * Add configurable global kernel-metric-hysteresis option (default 8) to
+    suppress frequent kernel route metric rewrites under reflect-kernel-metric
+    while tracking the actual installed kernel priority per route.
+
+ -- Yuzu <yuzu@localhost>  Fri, 18 Dec 2026 12:30:00 +0800
+
 babeld (1.13.1+ds-1+owd2) unstable; urgency=medium
 
   * Replace single-stage Q15 loss EWMA with Q24 two-stage EWMA and nonlinear
