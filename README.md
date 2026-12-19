@@ -3,7 +3,7 @@
 基于 Debian `babeld 1.13.1+ds-1`，将链路度量改为单向丢包与单程延迟（OWD）：
 
 - `patches/01-forward-owd.patch`：使用正向单向代价与 `CLOCK_REALTIME` 单程延迟。
-- `patches/02-loss-ewma.patch`：使用 Q24 两级 EWMA 平滑组播 Hello 丢包率、非线性丢包惩罚，并新增 `loss-decay` 与 `loss-penalty` 接口配置项。
+- `patches/02-loss-ewma.patch` 使用两级 EWMA 估计组播 Hello 丢包率，按持续丢包和突发丢包计算接收代价，并在 `local-port` 邻居输出中提供 `loss` 百分比。
 - `patches/03-route-hysteresis.patch`：在选路切换时增加平滑代价迟滞门槛（全局 `route-hysteresis` 配置项）。
 - `patches/04-kernel-metric-hysteresis.patch`：在启用 `reflect-kernel-metric` 时为内核路由优先级更新增加迟滞死区（全局 `kernel-metric-hysteresis` 配置项），避免微小度量抖动触发频繁的内核路由删加与上层 IGP/BGP 重算。
 
@@ -19,7 +19,7 @@ bash build.sh
 bash build.sh arm64
 ```
 
-生成包版本为 `1.13.1+ds-1+owd3`。
+生成包版本为 `1.13.1+ds-1+owd4`。
 
 ## 配置要求
 
@@ -53,25 +53,33 @@ cost = min(txcost + rttcost, 65535)
   - `[-10 ms, 0)` 范围内的微小负偏移截断为 `0`；
   - 有效样本按 `rtt-decay / 256` 进行 EWMA 平滑，并通过 `rtt-min`、`rtt-max`、`max-rtt-penalty` 线性映射为 `rttcost`。
 
-### 3. 丢包 EWMA 与非线性惩罚
+### 3. 持续丢包与突发丢包
 
-开启 `link-quality` 时，根据组播 Hello 的接收（`0`）与缺失（`1`）维护 Q24 定点两级 EWMA 丢包率 `p1`、`p2`：
+开启 `link-quality` 后，每收到一个组播 Hello 记为 `x = 0`，每缺失一个记为 `x = 1`。若收到的序号有跳跃，先逐个处理缺失样本，再处理收到的 Hello。首次收到 Hello、可达性窗口归零或序号回退触发重置时，清空丢包估计。
 
-- 首次收到 Hello（或 16 位可达性窗口归零、序号回退重置后）初始化 `p1 = p2 = 0`。
-- 每次收到或缺失 Hello 按 `α = loss-decay / 256`（默认 `8 / 256`）依次更新两级平滑，与 `rtt-decay` 独立：
-
-```text
-p1 = p1 + α * (loss - p1)
-p2 = p2 + α * (p1 - p2)
-```
-
-- 接收代价将丢包权重与接口基础代价 `cost` 解耦，5% 以下使用二次惩罚以钝化偶发随机丢包，5% 及以上保持 `loss-penalty * p / (1 - p)`（默认 `loss-penalty = 2048`）：
+两级 EWMA 采用 Q24 定点数。设 `d = loss-decay`，默认值为 8。第一级跟踪近期变化，第二级平滑短期波动。两级都按 Hello 样本更新，实际响应时间随 Hello 间隔变化。
 
 ```text
-rxcost = min(cost + floor(loss_penalty * (p2 / (1 - p2)) * min(p2 / 0.05, 1)), 65535)
+fast = fast + d / 256 * (x - fast)
+slow = slow + d / (512 - d) * (fast - slow)
+burst = burst * (1 - d / 256)
+if x == 1 and fast >= 0.10 and fast - slow >= 0.075:
+    burst = max(burst, fast - slow)
+p = max(slow, burst)
 ```
 
-超过 40 秒未收到 Hello 的老化惩罚及 180 秒不可达门限保持不变。
+当快速估计达到 10%，且高出慢速估计至少 7.5 个百分点时，用两者的差值反映突发丢包。该值随每个样本衰减，降到慢速估计以下后由慢速估计决定代价。链路原本无丢包时，默认参数下孤立连丢 1～3 个 Hello 不加罚，连续第 4 个缺失样本会触发快速惩罚。
+
+有效丢包率 `p` 不超过 2.5% 时保持基础代价，2.5% 到 4% 之间线性提高惩罚权重，达到 4% 后使用完整的 `loss-penalty`。
+
+```text
+weight = clamp((p - 0.025) / 0.015, 0, 1)
+rxcost = min(cost + floor(loss_penalty * weight * p / (1 - p)), 65535)
+```
+
+`p = 1` 时接收代价为 `INFINITY`。原有 40 秒老化惩罚和连续缺失 12 个 Hello 或超时 180 秒的不可达判定保留。
+
+`local-port` 的 `dump` 和 `monitor` 在启用 `link-quality` 时输出 `loss`，数值为本机接收方向的 `p`，以百分比显示并保留三位小数。组播不可达时显示 `100.000`。本机选路使用对端通过 IHU 通告的接收代价。
 
 ### 4. 选路迟滞
 

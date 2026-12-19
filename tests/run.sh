@@ -5,7 +5,7 @@ source_root=$(cd -- "${1:?Usage: tests/run.sh PATCHED_SOURCE_DIR}" && pwd)
 test_build=$(mktemp -d)
 trap 'rm -rf -- "$test_build"' EXIT
 cd -- "$source_root"
-make -j2 BLAKE_SRCS= BLAKE_CFLAGS= LDLIBS=-lb2
+make -j"$(nproc)" BLAKE_SRCS= BLAKE_CFLAGS= LDLIBS=-lb2
 cc -g -O1 -I. -c -Dmain=babeld_main babeld.c -o "$test_build/babeld.o"
 objects=()
 for object in ./*.o; do

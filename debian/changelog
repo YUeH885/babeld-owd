@@ -1,3 +1,13 @@
+babeld (1.13.1+ds-1+owd4) unstable; urgency=medium
+
+  * Smooth persistent multicast Hello loss with a slower second EWMA and
+    increase the penalty weight gradually between 2.5% and 4% loss.
+  * Track excess loss during bursts and decay it independently on recovery.
+  * Report the effective loss percentage in local-port neighbour dumps and
+    monitor events when link-quality is enabled.
+
+ -- Yuzu <yuzu@localhost>  Sat, 19 Dec 2026 13:15:58 +0800
+
 babeld (1.13.1+ds-1+owd3) unstable; urgency=medium
 
   * Add configurable global kernel-metric-hysteresis option (default 8) to

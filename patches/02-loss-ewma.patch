@@ -1,22 +1,29 @@
 --- a/babeld.man
 +++ b/babeld.man
-@@ -429,6 +429,22 @@ and
+@@ -429,6 +429,29 @@ and
  .BR 0
  otherwise.
  .TP
 +.BI loss\-decay " decay"
-+This specifies the decay factor for the two-stage exponential moving
-+average of multicast Hello packet loss, in units of 1/256.  Must be
-+between 1 and 256, inclusive.  Higher values react faster to packet loss
-+and recovery.  The default is
++This sets the decay parameter d for multicast Hello loss estimation.
++The two successive exponential moving averages use weights d/256 and
++d/(512 \- d).  Higher values react faster to loss and recovery.
++Must be between 1 and 256, inclusive.  The default is
 +.BR 8 .
 +.TP
 +.BI loss\-penalty " cost"
-+This specifies the cost weight applied to multicast Hello packet loss when
++When
 +.B link\-quality
-+is enabled, adding
-+.BI loss\-penalty " * (p / (1 - p)) * min(p / 0.05, 1)"
-+to the interface base cost.  Must be between 1 and 65535, inclusive.
++is enabled, add this weight times p/(1 \- p) to the interface base cost.
++The weight is zero up to 2.5% loss, increases linearly to its configured
++value at 4% loss, and stays at that value for higher loss.
++The loss fraction p normally follows the slower moving average.
++When a missed Hello raises the fast average to at least 10% and at
++least 7.5 percentage points above the slow average, the excess provides
++a temporary lower bound on p.  This bound decays by d/256 per Hello.
++The local interface reports p as a percentage in the
++.B loss
++field.  The configured weight must be between 1 and 65535, inclusive.
 +The default is
 +.BR 2048 .
 +.TP
@@ -138,6 +145,43 @@
      struct key *key;
      unsigned int pc;
      unsigned char index[INDEX_LEN];
+--- a/local.c
++++ b/local.c
+@@ -142,8 +142,16 @@ static void
+ local_notify_neighbour_1(struct local_socket *s,
+                          struct neighbour *neigh, int kind)
+ {
+-    char buf[512], rttbuf[64];
++    char buf[512], lossbuf[32], rttbuf[64];
+     int rc;
++
++    lossbuf[0] = '\0';
++    if((neigh->ifp->flags & IF_LQ)) {
++        rc = snprintf(lossbuf, sizeof(lossbuf), " loss %s",
++                      format_thousands(neighbour_loss(neigh)));
++        if(rc < 0 || rc >= (int)sizeof(lossbuf))
++            lossbuf[0] = '\0';
++    }
+
+     rttbuf[0] = '\0';
+     if(valid_rtt(neigh)) {
+@@ -156,7 +164,7 @@ local_notify_neighbour_1(struct local_socket *s,
+     rc = snprintf(buf, 512,
+                   "%s neighbour %lx address %s "
+                   "if %s reach %04x ureach %04x "
+-                  "rxcost %u txcost %u%s cost %u\n",
++                  "rxcost %u txcost %u%s%s cost %u\n",
+                   local_kind(kind),
+                   /* Neighbours never move around in memory , so we can use the
+                      address as a unique identifier. */
+@@ -167,6 +175,7 @@ local_notify_neighbour_1(struct local_socket *s,
+                   neigh->uhello.reach,
+                   neighbour_rxcost(neigh),
+                   neighbour_txcost(neigh),
++                  lossbuf,
+                   rttbuf,
+                   neighbour_cost(neigh));
+
 --- a/neighbour.c
 +++ b/neighbour.c
 @@ -21,6 +21,7 @@ THE SOFTWARE.
@@ -148,67 +192,81 @@
  #include <string.h>
  #include <stdio.h>
  #include <sys/time.h>
-@@ -127,6 +128,25 @@ find_neighbour(const unsigned char *address, struct interface *ifp)
+@@ -127,6 +128,52 @@ find_neighbour(const unsigned char *address, struct interface *ifp)
      return neigh;
  }
  
-+static unsigned int
-+loss_penalty_cost(const struct interface *ifp, unsigned int loss)
-+{
-+    uint64_t denom, penalty;
++#define LOSS_FLOOR (LOSS_EWMA_ONE / 40)       /* 2.5% */
++#define LOSS_FULL (LOSS_EWMA_ONE / 25)        /* 4% */
++#define LOSS_SEVERE (LOSS_EWMA_ONE / 10)      /* 10% */
++#define LOSS_BURST_GAP (LOSS_EWMA_ONE * 3 / 40) /* 7.5 percentage points */
 +
++static unsigned int
++loss_cost(const struct neighbour *neigh)
++{
++    const struct interface *ifp = neigh->ifp;
++    unsigned int loss = MAX(neigh->loss_slow, neigh->loss_burst);
++    uint64_t scaled;
++
++    if(loss <= LOSS_FLOOR)
++        return ifp->cost;
 +    if(loss >= LOSS_EWMA_ONE)
 +        return INFINITY;
 +
-+    denom = LOSS_EWMA_ONE - loss;
-+    /* Quadratic below 5% loss to dampen isolated drops;
-+       linear in p / (1 - p) at or above 5%. */
-+    if((uint64_t)loss * 20ULL < LOSS_EWMA_ONE)
-+        penalty = ((uint64_t)ifp->loss_penalty * 20ULL * loss * loss) /
-+            (denom * LOSS_EWMA_ONE);
-+    else
-+        penalty = ((uint64_t)ifp->loss_penalty * loss) / denom;
-+    return MIN(ifp->cost + penalty, INFINITY);
++    scaled = (uint64_t)ifp->loss_penalty * loss;
++    if(loss < LOSS_FULL)
++        scaled = scaled * (loss - LOSS_FLOOR) / (LOSS_FULL - LOSS_FLOOR);
++    return MIN(ifp->cost + scaled / (LOSS_EWMA_ONE - loss), INFINITY);
++}
++
++static void
++update_loss(struct neighbour *neigh, int missed)
++{
++    unsigned int d = neigh->ifp->loss_decay;
++    /* Double the mean sample age in the second stage while preserving
++       immediate response at full decay. */
++    unsigned int denom = 512 - d;
++    unsigned int sample = missed ? LOSS_EWMA_ONE : 0;
++
++    neigh->loss_fast = ((uint64_t)(256 - d) * neigh->loss_fast +
++                        (uint64_t)d * sample + 128) >> 8;
++    neigh->loss_slow = ((uint64_t)(denom - d) * neigh->loss_slow +
++                        (uint64_t)d * neigh->loss_fast + denom / 2) / denom;
++
++    /* A high but steady loss rate is already reflected in the slow EWMA.
++       Retain only the excess during a burst and let it decay independently. */
++    neigh->loss_burst = (uint64_t)(256 - d) * neigh->loss_burst >> 8;
++    if(missed && neigh->loss_fast >= LOSS_SEVERE &&
++       neigh->loss_fast >= neigh->loss_slow + LOSS_BURST_GAP)
++        neigh->loss_burst = MAX(neigh->loss_burst,
++                                 neigh->loss_fast - neigh->loss_slow);
 +}
 +
  /* Recompute a neighbour's rxcost.  Return true if anything changed.
     This does not call local_notify_neighbour, see update_neighbour_metric. */
  int
-@@ -185,6 +205,33 @@ update_neighbour(struct neighbour *neigh, struct hello_history *hist,
+@@ -185,6 +232,20 @@ update_neighbour(struct neighbour *neigh, struct hello_history *hist,
          rc = 1;
      }
  
 +    if(!unicast && (neigh->ifp->flags & IF_LQ)) {
-+        unsigned int old2 = neigh->hello_loss2;
-+        unsigned int loss1 = hist->reach ? neigh->hello_loss1 : 0;
-+        unsigned int loss2 = hist->reach ? neigh->hello_loss2 : 0;
-+        unsigned int decay = neigh->ifp->loss_decay;
++        unsigned int old_cost = loss_cost(neigh);
 +
-+        if(hist->reach != 0) {
-+            while(missed_hellos-- > 0) {
-+                loss1 = (unsigned int)(((uint64_t)(256 - decay) * loss1 +
-+                                        (uint64_t)decay * LOSS_EWMA_ONE +
-+                                        128) >> 8);
-+                loss2 = (unsigned int)(((uint64_t)(256 - decay) * loss2 +
-+                                        (uint64_t)decay * loss1 + 128) >> 8);
-+            }
-+            if(hello >= 0) {
-+                loss1 = (unsigned int)(((uint64_t)(256 - decay) * loss1 +
-+                                        128) >> 8);
-+                loss2 = (unsigned int)(((uint64_t)(256 - decay) * loss2 +
-+                                        (uint64_t)decay * loss1 + 128) >> 8);
-+            }
++        if(!hist->reach) {
++            neigh->loss_fast = neigh->loss_slow = neigh->loss_burst = 0;
++        } else {
++            while(missed_hellos-- > 0)
++                update_loss(neigh, 1);
++            if(hello >= 0)
++                update_loss(neigh, 0);
 +        }
-+        neigh->hello_loss1 = loss1;
-+        neigh->hello_loss2 = loss2;
-+        rc = rc || loss_penalty_cost(neigh->ifp, loss2) !=
-+            loss_penalty_cost(neigh->ifp, old2);
++        rc = rc || loss_cost(neigh) != old_cost;
 +    }
 +
      if(hello >= 0) {
          hist->seqno = hello;
          hist->reach >>= 1;
-@@ -293,14 +340,12 @@ neighbour_rxcost(struct neighbour *neigh)
+@@ -293,23 +354,40 @@ neighbour_rxcost(struct neighbour *neigh)
         ((ureach & 0xFFF0) == 0 || udelay >= 180000)) {
          return INFINITY;
      } else if((neigh->ifp->flags & IF_LQ)) {
@@ -224,11 +282,39 @@
 +        /* Link-quality estimation requires multicast Hello reachability. */
 +        if((reach & 0xFFF0) == 0 || delay >= 180000)
 +            return INFINITY;
-+        cost = loss_penalty_cost(neigh->ifp, neigh->hello_loss2);
++        cost = loss_cost(neigh);
 +        if(cost < INFINITY && delay >= 40000)
              cost = (cost * (delay - 20000) + 10000) / 20000;
          return MIN(cost, INFINITY);
      } else {
+         if(two_three(reach) || two_three(ureach))
+             return neigh->ifp->cost;
+         else
+             return INFINITY;
+     }
+ }
++
++/* Return multicast Hello loss in thousandths of a percent
++   (0..100000, formatted by format_thousands as 0.000..100.000). */
++unsigned int
++neighbour_loss(const struct neighbour *neigh)
++{
++    unsigned int loss;
++
++    if((neigh->hello.reach & 0xFFF0) == 0 ||
++       timeval_minus_msec(&now, &neigh->hello.time) >= 180000)
++        return 100000;
++
++    loss = MAX(neigh->loss_slow, neigh->loss_burst);
++    if(loss >= LOSS_EWMA_ONE)
++        return 100000;
++
++    return (unsigned int)(((uint64_t)loss * 100000ULL +
++                           (LOSS_EWMA_ONE / 2)) / LOSS_EWMA_ONE);
++}
+
+ unsigned
+ neighbour_rttcost(struct neighbour *neigh)
 --- a/neighbour.h
 +++ b/neighbour.h
 @@ -20,6 +20,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
@@ -244,8 +330,16 @@
      unsigned char address[16];
      struct hello_history hello;
      struct hello_history uhello; /* for Unicast Hellos */
-+    unsigned int hello_loss1;    /* First-stage Hello loss EWMA, Q24. */
-+    unsigned int hello_loss2;    /* Second-stage Hello loss EWMA, Q24. */
++    unsigned int loss_fast, loss_slow; /* Multicast Hello EWMAs, Q24. */
++    unsigned int loss_burst;           /* Decaying excess loss, Q24. */
      unsigned short txcost;
      struct timeval ihu_time;
      unsigned short ihu_interval;   /* in centiseconds */
+@@ -70,6 +74,7 @@ int update_neighbour(struct neighbour *neigh, struct hello_history *hist,
+ unsigned check_neighbours(void);
+ unsigned neighbour_txcost(struct neighbour *neigh);
+ unsigned neighbour_rxcost(struct neighbour *neigh);
++unsigned int neighbour_loss(const struct neighbour *neigh);
+ unsigned neighbour_rttcost(struct neighbour *neigh);
+ unsigned neighbour_cost(struct neighbour *neigh);
+ int valid_rtt(struct neighbour *neigh);

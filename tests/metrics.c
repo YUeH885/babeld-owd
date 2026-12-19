@@ -1,10 +1,14 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Include the actual parser and serializer to exercise static wire helpers. */
 #include "message.c"
+#include "local.h"
 
 static time_t monotonic_sec = 1000;
 static time_t realtime_sec = 1700000000;
@@ -73,7 +77,7 @@ static void
 loss_tests(struct interface *ifp)
 {
     struct neighbour n = {0};
-    unsigned int old1, old2, peak_penalty = 0;
+    unsigned int old1, old2;
     int i;
     const unsigned int decays[] = {1, 4, 8};
 
@@ -91,24 +95,21 @@ loss_tests(struct interface *ifp)
 
     /* Initial multicast Hello starts at 0% loss. */
     update_neighbour(&n, &n.hello, 0, 100, 400);
-    assert(n.hello_loss1 == 0 && n.hello_loss2 == 0 && neighbour_rxcost(&n) == 1);
+    assert(n.loss_fast == 0 && n.loss_slow == 0 && neighbour_rxcost(&n) == 1);
 
-    /* Nonlinear penalty curve: quadratic below 5%, continuous at 5%, p/(1-p) above. */
-    n.hello_loss2 = (LOSS_EWMA_ONE + 100) / 200; /* 0.5% */
-    assert(neighbour_rxcost(&n) == 2);
-    n.hello_loss2 = (LOSS_EWMA_ONE + 50) / 100;  /* 1.0% */
-    assert(neighbour_rxcost(&n) == 5);
-    n.hello_loss2 = (LOSS_EWMA_ONE * 2 + 50) / 100; /* 2.0% */
-    assert(neighbour_rxcost(&n) == 17);
-    n.hello_loss2 = 838860; /* Just below 5% knee */
-    assert(neighbour_rxcost(&n) == 108);
-    n.hello_loss2 = 838861; /* At 5% knee */
-    assert(neighbour_rxcost(&n) == 108);
-    n.hello_loss2 = (LOSS_EWMA_ONE + 5) / 10; /* 10.0% */
+    n.loss_slow = LOSS_EWMA_ONE / 40; /* 2.5% */
+    assert(neighbour_rxcost(&n) == 1 && neighbour_loss(&n) == 2500);
+    n.loss_slow = LOSS_EWMA_ONE * 3 / 100; /* One third of full weight */
+    assert(neighbour_rxcost(&n) == 22);
+    n.loss_slow = LOSS_EWMA_ONE / 25 - 1;
+    assert(neighbour_rxcost(&n) == 86);
+    n.loss_slow = LOSS_EWMA_ONE / 25; /* 4% */
+    assert(neighbour_rxcost(&n) == 86);
+    n.loss_slow = (LOSS_EWMA_ONE + 5) / 10; /* 10.0% */
     assert(neighbour_rxcost(&n) == 228);
-    n.hello_loss2 = LOSS_EWMA_ONE / 5; /* 20.0% */
+    n.loss_slow = LOSS_EWMA_ONE / 5; /* 20.0% */
     assert(neighbour_rxcost(&n) == 512);
-    n.hello_loss2 = LOSS_EWMA_ONE / 2; /* 50.0% */
+    n.loss_slow = LOSS_EWMA_ONE / 2; /* 50.0% */
     assert(neighbour_rxcost(&n) == 2049);
 
     /* Changing loss_penalty scales penalty without altering base cost. */
@@ -116,24 +117,22 @@ loss_tests(struct interface *ifp)
     assert(neighbour_rxcost(&n) == 4097);
     ifp->loss_penalty = DEFAULT_LOSS_PENALTY;
 
-    /* Single isolated missed Hello stays below default route hysteresis (peak <= 5),
-       and stops reporting changes once integer cost returns to base cost. */
-    n.hello_loss1 = n.hello_loss2 = 0;
-    now.tv_sec += 8;
-    update_neighbour(&n, &n.hello, 0, 102, 400); /* 1 missed Hello (seqno 101) */
-    for(i = 0; i < 200; i++) {
-        unsigned int pen = neighbour_rxcost(&n) - ifp->cost;
-        int changed;
-        if(pen > peak_penalty)
-            peak_penalty = pen;
-        now.tv_sec += 4;
-        changed = update_neighbour(&n, &n.hello, 0, (103 + i) & 0xFFFF, 400);
-        if(i >= 150) {
-            assert(n.hello_loss2 > 0 && neighbour_rxcost(&n) == ifp->cost);
-            assert(changed == 0);
+    /* A delayed peak after the burst must not penalize a healthy link. */
+    for(int drops = 1; drops <= 3; drops++) {
+        struct neighbour clean = {.ifp = ifp};
+        update_neighbour(&clean, &clean.hello, 0, 0, 400);
+        now.tv_sec += 4 * drops;
+        for(i = 1; i <= 200; i++) {
+            int changed;
+            now.tv_sec += 4;
+            changed = update_neighbour(&clean, &clean.hello, 0, drops + i, 400);
+            assert(neighbour_rxcost(&clean) == ifp->cost);
+            if(i == 1)
+                assert(neighbour_loss(&clean) > 0);
+            if(i > 6)
+                assert(!changed);
         }
     }
-    assert(peak_penalty == 5);
 
     /* Q24 precision: 0.5% periodic loss converges accurately across decay values. */
     for(i = 0; i < 3; i++) {
@@ -143,7 +142,6 @@ loss_tests(struct interface *ifp)
         ifp->loss_decay = decays[i];
         n.hello.reach = 0;
         n.hello.seqno = -1;
-        n.hello_loss1 = n.hello_loss2 = 0;
         update_neighbour(&n, &n.hello, 0, seq, 400);
         for(step = 1; step <= 20000; step++) {
             now.tv_sec += 4;
@@ -154,7 +152,7 @@ loss_tests(struct interface *ifp)
             }
             update_neighbour(&n, &n.hello, 0, seq, 400);
             if(step > 10000)
-                sum += n.hello_loss2;
+                sum += n.loss_slow;
         }
         /* Average over 10000 steps (9950 received Hellos): within 0.495%..0.505%. */
         {
@@ -167,34 +165,145 @@ loss_tests(struct interface *ifp)
     ifp->loss_decay = DEFAULT_LOSS_DECAY;
 
     /* Unicast Hellos do not alter multicast loss EWMA. */
-    old1 = n.hello_loss1;
-    old2 = n.hello_loss2;
+    old1 = n.loss_fast;
+    old2 = n.loss_slow;
     update_neighbour(&n, &n.uhello, 1, 11, 400);
-    assert(n.hello_loss1 == old1 && n.hello_loss2 == old2);
+    assert(n.loss_fast == old1 && n.loss_slow == old2);
 
-    /* Full decay saturates to INFINITY without overflow and recovers on next Hello. */
+    /* Full decay saturates without overflow and recovers on the next Hello. */
     ifp->loss_decay = 256;
     ifp->loss_penalty = 0xFFFF;
     now.tv_sec += 8;
     update_neighbour(&n, &n.hello, 0, -1, 0);
-    assert(n.hello_loss2 == LOSS_EWMA_ONE && neighbour_rxcost(&n) == INFINITY);
+    assert(n.loss_slow == LOSS_EWMA_ONE && neighbour_rxcost(&n) == INFINITY &&
+           neighbour_loss(&n) == 100000);
     now.tv_sec += 4;
     update_neighbour(&n, &n.hello, 0, (n.hello.seqno + 1) & 0xFFFF, 400);
-    assert(n.hello_loss1 == 0 && n.hello_loss2 == 0 && neighbour_rxcost(&n) == 1);
+    assert(n.loss_fast == 0 && n.loss_slow == 0 && neighbour_rxcost(&n) == 1);
     ifp->loss_decay = DEFAULT_LOSS_DECAY;
     ifp->loss_penalty = DEFAULT_LOSS_PENALTY;
 
-    /* Neighbour reboot (backward jump) or expired reach window resets loss EWMA. */
-    n.hello_loss1 = n.hello_loss2 = LOSS_EWMA_ONE / 10;
+    n.loss_fast = n.loss_slow = n.loss_burst = LOSS_EWMA_ONE / 10;
     update_neighbour(&n, &n.hello, 0, (n.hello.seqno - 50) & 0xFFFF, 400);
-    assert(n.hello_loss1 == 0 && n.hello_loss2 == 0 && neighbour_rxcost(&n) == 1);
+    assert(n.loss_fast == 0 && n.loss_slow == 0 && n.loss_burst == 0 &&
+           neighbour_rxcost(&n) == 1 && neighbour_loss(&n) == 0);
+
+    /* Detect the fourth miss even when a sequence gap arrives in one batch. */
+    {
+        struct neighbour timer = {.ifp = ifp}, gap = {.ifp = ifp};
+        unsigned int prev;
+        update_neighbour(&timer, &timer.hello, 0, 0, 400);
+        update_neighbour(&gap, &gap.hello, 0, 0, 400);
+        now.tv_sec += 19;
+        update_neighbour(&timer, &timer.hello, 0, -1, 0);
+        prev = neighbour_rxcost(&timer);
+        assert(timer.hello.seqno == 4 && prev > 200 &&
+               neighbour_loss(&timer) >= 10000);
+        now.tv_sec++;
+        update_neighbour(&gap, &gap.hello, 0, 5, 400);
+        for(i = 5; i < 205; i++) {
+            unsigned int cost;
+            update_neighbour(&timer, &timer.hello, 0, i, 400);
+            cost = neighbour_rxcost(&timer);
+            if(i == 5)
+                assert(cost == neighbour_rxcost(&gap) && cost < prev);
+            assert(cost <= prev && prev - cost <= 10);
+            prev = cost;
+            now.tv_sec += 4;
+        }
+        assert(prev == ifp->cost);
+    }
+
+    /* A steady 10% loss crosses the fast threshold without a new burst. */
+    {
+        struct neighbour steady = {.ifp = ifp};
+        update_neighbour(&steady, &steady.hello, 0, 0, 400);
+        for(i = 1; i <= 900; i++) {
+            now.tv_sec += 4;
+            if(i % 10 == 1)
+                continue;
+            update_neighbour(&steady, &steady.hello, 0, i, 400);
+            if(i > 840) {
+                assert(steady.loss_burst == 0);
+                assert(neighbour_rxcost(&steady) >= 226 &&
+                       neighbour_rxcost(&steady) <= 230);
+            }
+        }
+    }
+
+    /* A periodic 1/30 loss must converge regardless of initial conditions. */
+    {
+        struct neighbour cold = {.ifp = ifp}, warm = {.ifp = ifp};
+        update_neighbour(&cold, &cold.hello, 0, 0, 400);
+        update_neighbour(&warm, &warm.hello, 0, 0, 400);
+        warm.loss_fast = warm.loss_slow = LOSS_EWMA_ONE / 10;
+        for(i = 1; i <= 900; i++) {
+            now.tv_sec += 4;
+            if(i % 30 == 2)
+                continue;
+            update_neighbour(&cold, &cold.hello, 0, i, 400);
+            update_neighbour(&warm, &warm.hello, 0, i, 400);
+            if(i > 840) {
+                assert(neighbour_rxcost(&cold) > 20);
+                assert(neighbour_rxcost(&cold) == neighbour_rxcost(&warm));
+            }
+        }
+    }
+
+    {
+        int sv[2];
+        struct local_socket *ls;
+        char buf[512];
+        ssize_t len;
+        struct neighbour nl = {0};
+
+        nl.ifp = ifp;
+        nl.hello.seqno = nl.uhello.seqno = -1;
+        update_neighbour(&nl, &nl.hello, 0, 500, 400);
+        nl.txcost = 1;
+        nl.loss_slow = LOSS_EWMA_ONE / 16; /* 6.250% */
+
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        ls = local_socket_create(sv[0]);
+        assert(ls != NULL);
+        ls->monitor = 1;
+
+        local_notify_neighbour(&nl, LOCAL_ADD);
+        len = read(sv[1], buf, sizeof(buf) - 1);
+        assert(len > 0);
+        buf[len] = '\0';
+        assert(neighbour_rxcost(&nl) == 137);
+        assert(strstr(buf, " loss 6.250 ") != NULL);
+
+        /* Unreachable multicast reachability reports 100.000% loss. */
+        nl.hello.reach = 0x000F;
+        assert(neighbour_loss(&nl) == 100000);
+        local_notify_neighbour(&nl, LOCAL_CHANGE);
+        len = read(sv[1], buf, sizeof(buf) - 1);
+        assert(len > 0);
+        buf[len] = '\0';
+        assert(strstr(buf, " loss 100.000 ") != NULL);
+
+        /* Disabling IF_LQ omits the loss field from local output. */
+        nl.hello.reach = 0xFFFF;
+        ifp->flags &= ~IF_LQ;
+        local_notify_neighbour(&nl, LOCAL_CHANGE);
+        len = read(sv[1], buf, sizeof(buf) - 1);
+        assert(len > 0);
+        buf[len] = '\0';
+        assert(strstr(buf, " loss ") == NULL);
+        ifp->flags |= IF_LQ;
+
+        local_socket_destroy(num_local_sockets - 1);
+        close(sv[1]);
+    }
 
     /* 16-bit seqno wraparound stays continuous. */
     n.hello.reach = 0;
     update_neighbour(&n, &n.hello, 0, 65535, 400);
     now.tv_sec += 4;
     update_neighbour(&n, &n.hello, 0, 0, 400);
-    assert(n.hello_loss1 == 0 && n.hello_loss2 == 0);
+    assert(n.loss_fast == 0 && n.loss_slow == 0);
 }
 
 static void
@@ -577,8 +686,6 @@ main(void)
     assert(n);
     n->hello.reach = 0xffff;
     n->hello.time = now;
-    n->hello_loss1 = 0;
-    n->hello_loss2 = 0;
 
     /* First OWD sample initializes rtt directly and computes directional cost. */
     stamp = sent_hello(&ifp);
